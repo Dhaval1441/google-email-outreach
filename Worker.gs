@@ -123,10 +123,22 @@ function maintainLeads_(ctx) {
   var seen = {};
   var duplicates = false;
   ctx.leads.forEach(function (lead) {
-    var email = String(lead.email || '').trim().toLowerCase();
-    if (!email) return;
-    if (!seen[email]) {
-      if (lead.status !== 'Duplicate') seen[email] = true;
+    var emails = leadEmails_(lead);
+    if (!emails.length) return;
+    var hit = false;
+    for (var i = 0; i < emails.length; i++) {
+      var key = emails[i].toLowerCase();
+      if (seen[key]) {
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) {
+      if (lead.status !== 'Duplicate') {
+        emails.forEach(function (addr) {
+          seen[addr.toLowerCase()] = true;
+        });
+      }
       return;
     }
     var canMark = !lead.status || lead.status === 'Pending' || (lead.status === 'Error' && !lead.threadId);
@@ -229,7 +241,7 @@ function selectCandidate_(ctx) {
     var system = systemFor_(ctx, lead.leadId);
     var stage = outgoingStage_(normalizedStatus_(lead, system));
     if (!stage) continue;
-    if (!isEmailAddress_(lead.email)) {
+    if (!hasValidLeadEmail_(lead)) {
       lead.status = 'Bounced';
       lead.followUpDate = null;
       saveLead_(lead);
@@ -430,7 +442,12 @@ function recoverLead_(ctx, lead) {
     return markLeadError_(ctx, lead, system, system.lastError, 12);
   }
   var token = outreachToken_(lead.leadId, stage);
-  var result = gmailListMessages_(sender.email, sentSearchQuery_(lead.email, token), 5, '');
+  var result = gmailListMessages_(
+    sender.email,
+    sentSearchQuery_(primaryLeadEmail_(lead) || lead.email, token),
+    5,
+    ''
+  );
   var failure = handleGmailFailure_(ctx, sender, result, null);
   if (failure) return failure;
   var messages = (result.data && result.data.messages) || [];
@@ -611,7 +628,11 @@ function sendCandidate_(ctx, candidate) {
   if (!system.setId || !template) {
     return markLeadError_(ctx, lead, system, 'Missing an active template for set ' + (system.setId || '(none)') + ' stage ' + stage + '.', 12);
   }
-  var subject = personalize_(template.subject, lead);
+  var personalizeExtras = {
+    sender: sender,
+    senderName: sender.displayName || sender.email.split('@')[0]
+  };
+  var subject = personalize_(template.subject, lead, personalizeExtras);
   var token = outreachToken_(lead.leadId, stage);
   system.needsRecovery = true;
   system.sendStage = stage;
@@ -628,15 +649,16 @@ function sendCandidate_(ctx, candidate) {
   SpreadsheetApp.flush();
 
   var replyId = stage === 'initial' ? '' : formatRfcMessageId_(system.lastMessageId);
+  var toHeader = formatToHeader_(lead.name || lead.businessName, lead.email);
   var raw = buildRawMessage_({
     from: formatAddress_(sender.displayName || sender.email.split('@')[0], sender.email),
-    to: formatAddress_(lead.name, lead.email),
+    to: toHeader,
     subject: subject,
     date: ctx.now,
     inReplyTo: replyId,
     references: replyId,
     token: token,
-    html: htmlBody_(personalize_(template.body, lead), token)
+    html: htmlBody_(personalize_(template.body, lead, personalizeExtras), token)
   });
   var result = gmailSend_(sender.email, raw, stage === 'initial' ? '' : lead.threadId);
   if (!result.ok) {
@@ -649,8 +671,8 @@ function sendCandidate_(ctx, candidate) {
     return slotResult_(false, true, 'Sent mail for ' + lead.leadId + ' needs a thread id. The next slot will look it up.');
   }
   applySent_(ctx, lead, sender, system, stage, result.data.threadId, result.data.id, subject);
-  appendLog_(lead.leadId, 'Sent ' + stage, sender.email, subject);
-  return slotResult_(false, true, 'Sent ' + stage + ' to ' + lead.email + '.');
+  appendLog_(lead.leadId, 'Sent ' + stage, sender.email, subject + ' | To: ' + leadEmails_(lead).join(', '));
+  return slotResult_(false, true, 'Sent ' + stage + ' to ' + leadEmails_(lead).join(', ') + '.');
 }
 
 function applySent_(ctx, lead, sender, system, stage, threadId, apiMessageId, subject) {

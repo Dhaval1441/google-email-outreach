@@ -177,6 +177,21 @@ function formatAddress_(name, email) {
   return encodeMimeHeader_(display) + ' <' + email + '>';
 }
 
+/**
+ * One send, every address in To.
+ * Email ID may hold up to a few addresses separated by commas.
+ */
+function formatToHeader_(name, emailField) {
+  var emails = parseEmailList_(emailField);
+  if (!emails.length) return String(emailField || '').trim();
+  if (emails.length === 1) return formatAddress_(name, emails[0]);
+  var parts = [formatAddress_(name, emails[0])];
+  for (var i = 1; i < emails.length; i++) {
+    parts.push(emails[i]);
+  }
+  return parts.join(', ');
+}
+
 function wrapBase64_(value) {
   return String(value).replace(/.{1,76}/g, function (chunk) {
     return chunk + '\r\n';

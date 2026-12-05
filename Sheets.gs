@@ -17,6 +17,7 @@ var LEAD_HEADERS = [
   'Email ID',
   'Business Name',
   'Website URL',
+  'Service Required',
   'Country',
   'Sender Email',
   'Sent Date',
@@ -196,6 +197,7 @@ function leadFromRow_(rowNumber, index, row) {
     email: String(cell_(row, index, 'Email ID') || '').trim(),
     businessName: String(cell_(row, index, 'Business Name') || '').trim(),
     websiteUrl: String(cell_(row, index, 'Website URL') || '').trim(),
+    serviceRequired: String(cell_(row, index, 'Service Required') || '').trim(),
     country: String(cell_(row, index, 'Country') || '').trim(),
     senderEmail: String(cell_(row, index, 'Sender Email') || '').trim(),
     sentDate: parseSheetDate_(cell_(row, index, 'Sent Date')),
@@ -531,6 +533,7 @@ function saveLead_(lead) {
     'Email ID': lead.email || '',
     'Business Name': lead.businessName || '',
     'Website URL': lead.websiteUrl || '',
+    'Service Required': lead.serviceRequired || '',
     'Country': lead.country || '',
     'Sender Email': lead.senderEmail || '',
     'Sent Date': blankToNullDate_(lead.sentDate),
@@ -725,12 +728,55 @@ function isEmailAddress_(value) {
   return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(value || '').trim());
 }
 
-function personalize_(text, lead) {
+/** Split Email ID cell into 1–N addresses (comma / semicolon / newline). */
+function parseEmailList_(value) {
+  return String(value || '')
+    .split(/[,;\n|]+/)
+    .map(function (part) {
+      return String(part || '').trim();
+    })
+    .filter(function (part) {
+      return isEmailAddress_(part);
+    });
+}
+
+function leadEmails_(lead) {
+  return parseEmailList_(lead && lead.email);
+}
+
+function primaryLeadEmail_(lead) {
+  var emails = leadEmails_(lead);
+  return emails.length ? emails[0] : '';
+}
+
+function hasValidLeadEmail_(lead) {
+  return leadEmails_(lead).length > 0;
+}
+
+/**
+ * Fill template placeholders from the lead (and optional sender).
+ * Use double braces: {{name}} {{websiteUrl}} {{serviceRequired}} {{senderName}} {{email}}
+ * Prices like $10 must be plain text — do not write {{10}}.
+ */
+function personalize_(text, lead, extras) {
+  extras = extras || {};
+  var website = (lead && lead.websiteUrl) || '';
+  var emails = leadEmails_(lead).join(', ') || (lead && lead.email) || '';
+  var service = (lead && lead.serviceRequired) || '';
+  var senderName =
+    extras.senderName ||
+    (extras.sender && (extras.sender.displayName || extras.sender.email)) ||
+    '';
   return String(text || '')
-    .replace(/\{\{\s*name\s*\}\}/gi, lead.name || '')
-    .replace(/\{\{\s*businessName\s*\}\}/gi, lead.businessName || '')
-    .replace(/\{\{\s*websiteUrl\s*\}\}/gi, lead.websiteUrl || '')
-    .replace(/\{\{\s*email\s*\}\}/gi, lead.email || '');
+    .replace(/\{\{\s*name\s*\}\}/gi, (lead && lead.name) || '')
+    .replace(/\{\{\s*businessName\s*\}\}/gi, (lead && lead.businessName) || '')
+    .replace(/\{\{\s*websiteUrl\s*\}\}/gi, website)
+    .replace(/\{\{\s*Website_URL\s*\}\}/gi, website)
+    .replace(/\{\s*Website_URL\s*\}/gi, website)
+    .replace(/\{\{\s*email\s*\}\}/gi, emails)
+    .replace(/\{\{\s*serviceRequired\s*\}\}/gi, service)
+    .replace(/\{\{\s*senderName\s*\}\}/gi, senderName)
+    .replace(/\{\{\s*senderEmail\s*\}\}/gi, (extras.sender && extras.sender.email) || '');
 }
 
 function addGap_(fromDate, days, jitterHours) {

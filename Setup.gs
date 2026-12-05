@@ -30,6 +30,7 @@ function setupSheets() {
   }
   var leads = ensureSheet_(LEADS_SHEET, LEAD_HEADERS);
   ensureHeader_(leads, 'Country', 'Website URL');
+  ensureHeader_(leads, 'Service Required', 'Website URL');
   var senders = ensureSheet_(SENDERS_SHEET, SENDER_HEADERS);
   var templates = ensureSheet_(TEMPLATES_SHEET, TEMPLATE_HEADERS);
   var settings = ensureSheet_(SETTINGS_SHEET, SETTINGS_HEADERS);
@@ -173,15 +174,17 @@ function writeGuide_(sheet) {
     '4. Deploy this script as a web app: execute as you, access anyone.',
     '5. Add every sender Gmail as a test user on the consent screen.',
     '6. Outreach → Authorize sender, once per Gmail account.',
-    '7. On Leads, fill Lead ID, Name, Email ID, Business Name, Website URL, and Country.',
+    '7. On Leads, fill Name, Email ID, Business Name, Website URL, Service Required, and Country.',
+    'Email ID may list 1–3 addresses in one cell (comma-separated). One send puts every address in To.',
     'Country decides the clock. Saturday and Sunday in that country are never mailed, including follow-ups.',
     'Mail goes only from 9:00am to 8:00pm local time. USA, Dubai, and European countries are recognized.',
     'At night, and on Sunday evening, the script only checks for replies. It does not send. One check at a time.',
     'USA uses Eastern time unless you write USA Central, USA Mountain, or USA Pacific.',
     '8. Replace the SAMPLE rows on Templates. Keep the Stage names: initial, fu1, fu2, fu3.',
-    '9. Placeholders: {{name}} {{businessName}} {{websiteUrl}} {{email}}',
+    '9. Placeholders: {{name}} {{businessName}} {{websiteUrl}} {{serviceRequired}} {{email}} {{senderName}}',
+    'Write prices as plain text ($10). Do not use {{10}}. Always use double braces {{likeThis}}.',
     '10. Outreach → Install trigger. Use the same Google account that authorized the senders.',
-    'Each tick sends at most one email. Leads are never mailed in a burst.',
+    'Each tick sends at most one email (to all addresses on that lead). Leads are never mailed in a burst.',
     'Follow-ups run after 3 days, then 4, then 5, on the same Gmail Thread ID, then Status becomes Closed.',
     'A reply fills Reply Date and stops that lead.',
     'Testing-mode refresh tokens expire after 7 days. Authorize sender again when AuthStatus says Needs auth.'
@@ -196,6 +199,7 @@ function writeGuide_(sheet) {
 function applySheetFormats_(leads, senders, templates, settings, system, inbox) {
   textColumn_(leads, 'Lead ID');
   textColumn_(leads, 'Email ID');
+  textColumn_(leads, 'Service Required');
   textColumn_(leads, 'Country');
   textColumn_(leads, 'Gmail Thread ID');
   dateTimeColumn_(leads, 'Sent Date');
