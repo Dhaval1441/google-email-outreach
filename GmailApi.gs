@@ -137,6 +137,7 @@ function buildRawMessage_(options) {
   var lines = [];
   lines.push('From: ' + options.from);
   lines.push('To: ' + options.to);
+  if (options.cc) lines.push('Cc: ' + options.cc);
   lines.push('Subject: ' + encodeMimeHeader_(options.subject));
   lines.push('Date: ' + options.date.toUTCString());
   lines.push('MIME-Version: 1.0');
@@ -153,13 +154,20 @@ function buildRawMessage_(options) {
   return Utilities.base64EncodeWebSafe(Utilities.newBlob(raw).getBytes()).replace(/=+$/, '');
 }
 
-function htmlBody_(text, token) {
+function htmlBody_(text, token, trackingPixelUrl) {
   var source = String(text || '');
   var looksLikeHtml = /<\/?[a-z][\s\S]*>/i.test(source);
   var hidden = '<div style="display:none;max-height:0;overflow:hidden">' + escapeHtml_(token) + '</div>';
-  if (looksLikeHtml) return source + hidden;
+  var pixel = '';
+  if (trackingPixelUrl) {
+    pixel =
+      '<img src="' +
+      escapeHtml_(trackingPixelUrl) +
+      '" width="1" height="1" alt="" style="display:block;border:0;width:1px;height:1px;max-height:1px;" />';
+  }
+  if (looksLikeHtml) return source + hidden + pixel;
   var escaped = escapeHtml_(source).replace(/\r\n/g, '\n').replace(/\n/g, '<br>\n');
-  return '<div>' + escaped + '</div>' + hidden;
+  return '<div>' + escaped + '</div>' + hidden + pixel;
 }
 
 function encodeMimeHeader_(value) {
@@ -181,6 +189,11 @@ function formatAddress_(name, email) {
  * One send, every address in To.
  * Email ID may hold up to a few addresses separated by commas.
  */
+function formatCcHeader_(emails) {
+  if (!emails || !emails.length) return '';
+  return emails.join(', ');
+}
+
 function formatToHeader_(name, emailField) {
   var emails = parseEmailList_(emailField);
   if (!emails.length) return String(emailField || '').trim();

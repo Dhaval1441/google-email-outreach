@@ -81,7 +81,11 @@ function authCallback(request) {
   );
 }
 
-function doGet() {
+function doGet(e) {
+  var params = e && e.parameter ? e.parameter : {};
+  if (String(params.t || '').toLowerCase() === 'open') {
+    return handleOpenTrackingRequest_(params);
+  }
   return HtmlService.createHtmlOutput(
     'Outreach is running. Use the spreadsheet menu to authorize each sender Gmail.'
   );

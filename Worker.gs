@@ -62,25 +62,27 @@ function runOneSlot_() {
   var queued = findQueuedReply_(ctx);
   if (queued) return confirmReply_(ctx, queued);
 
-  var unfinished = findUnfinishedSender_(ctx);
-  if (unfinished) return syncOnePage_(ctx, unfinished, false);
-
-  var prep = prepTarget_(ctx);
-  if (prep && prep.urgent) return syncOnePage_(ctx, prep.sender, true);
-
   var candidate = selectCandidate_(ctx);
-  if (candidate) {
-    if (candidate.kind === 'followup' && !followUpSyncIsFresh_(candidate.sender, ctx.now)) {
-      return syncOnePage_(ctx, candidate.sender, true);
-    }
-    var system = systemFor_(ctx, candidate.lead.leadId);
-    if (candidate.kind === 'followup' && !system.lastMessageId && system.gmailApiMessageId) {
-      return fetchRfcMessageId_(ctx, candidate);
-    }
-    return sendCandidate_(ctx, candidate);
+  var sendDueFollowUp =
+    candidate &&
+    candidate.kind === 'followup' &&
+    followUpIsDue_(candidate.lead, ctx.now) &&
+    leadSendWindow_(ctx, candidate.lead).ok;
+
+  if (!sendDueFollowUp) {
+    var unfinished = findUnfinishedSender_(ctx);
+    if (unfinished) return syncOnePage_(ctx, unfinished, false);
+
+    var prep = prepTarget_(ctx);
+    if (prep && prep.urgent) return syncOnePage_(ctx, prep.sender, true);
+
+    if (!candidate) candidate = selectCandidate_(ctx);
   }
 
-  if (prep) return syncOnePage_(ctx, prep.sender, true);
+  if (candidate) return completeCandidateSlot_(ctx, candidate);
+
+  var idlePrep = prepTarget_(ctx);
+  if (idlePrep) return syncOnePage_(ctx, idlePrep.sender, true);
 
   if (ctx.skippedForHours) {
     return slotResult_(true, false, 'Nothing to send. Reply checks run in the hours before the next local morning.');
@@ -152,6 +154,7 @@ function maintainLeads_(ctx) {
     });
     appendLog_('', 'Duplicate', '', 'Marked later rows that repeat an email address');
   }
+  clearStaleRecovery_(ctx);
 }
 
 function findRecoveryLead_(ctx) {
@@ -181,6 +184,7 @@ function findQueuedReply_(ctx) {
 function findUnfinishedSender_(ctx) {
   for (var i = 0; i < ctx.senders.length; i++) {
     var sender = ctx.senders[i];
+    if (senderUsesSmtp_(sender)) continue;
     if (!sender.inboxPageToken || !sender.active) continue;
     if (inCooldown_(sender.email, ctx.now)) continue;
     if (String(sender.authStatus).toLowerCase() === 'needs auth') continue;
@@ -297,7 +301,11 @@ function chooseSender_(ctx, forFollowUp) {
 
 function senderCanSend_(sender, ctx, forFollowUp) {
   if (!sender || !sender.active) return false;
-  if (String(sender.authStatus).toLowerCase() !== 'authorized') return false;
+  if (senderUsesSmtp_(sender)) {
+    if (!smtpSenderReady_(sender)) return false;
+  } else if (String(sender.authStatus).toLowerCase() !== 'authorized') {
+    return false;
+  }
   if (inCooldown_(sender.email, ctx.now)) return false;
   var limit = Number(sender.dailyLimit) || Number(ctx.settings.dailyLimitDefault) || 30;
   var sent = Number(sender.sentToday) || 0;
@@ -310,9 +318,33 @@ function senderLimit_(sender, settings) {
   return Number(sender.dailyLimit) || Number(settings.dailyLimitDefault) || 30;
 }
 
-function followUpSyncIsFresh_(sender, now) {
+function followUpIsDue_(lead, now) {
+  return !!(lead && lead.followUpDate && lead.followUpDate.getTime() <= now.getTime());
+}
+
+function completeCandidateSlot_(ctx, candidate) {
+  var smtpSender = senderUsesSmtp_(candidate.sender);
+  var due = followUpIsDue_(candidate.lead, ctx.now);
+  if (
+    candidate.kind === 'followup' &&
+    !smtpSender &&
+    !due &&
+    !followUpSyncIsFresh_(candidate.sender, ctx.now, ctx.settings)
+  ) {
+    return syncOnePage_(ctx, candidate.sender, true);
+  }
+  var system = systemFor_(ctx, candidate.lead.leadId);
+  if (candidate.kind === 'followup' && !smtpSender && !system.lastMessageId && system.gmailApiMessageId) {
+    return fetchRfcMessageId_(ctx, candidate);
+  }
+  return sendCandidate_(ctx, candidate);
+}
+
+function followUpSyncIsFresh_(sender, now, settings) {
   if (!sender || sender.inboxPageToken || !sender.syncFinishedAt) return false;
-  return now.getTime() - sender.syncFinishedAt.getTime() < 3 * 60 * 60 * 1000;
+  var hours = Number(settings && settings.syncReuseHours);
+  if (!hours || hours < 1) hours = 12;
+  return now.getTime() - sender.syncFinishedAt.getTime() < hours * 60 * 60 * 1000;
 }
 
 function pad2_(value) {
@@ -377,6 +409,7 @@ function prepTarget_(ctx) {
   var lookahead = 15 * 60 * 60 * 1000;
   var finalStretch = 3 * 60 * 60 * 1000;
   ctx.senders.forEach(function (sender) {
+    if (senderUsesSmtp_(sender)) return;
     if (!sender.active || sender.inboxPageToken) return;
     if (inCooldown_(sender.email, ctx.now)) return;
     if (String(sender.authStatus).toLowerCase() === 'needs auth') return;
@@ -405,7 +438,7 @@ function prepTarget_(ctx) {
     var syncedSinceClose = sender.syncFinishedAt && sender.syncFinishedAt.getTime() >= closedStart.getTime();
     var finalHours = soonest - ctx.now.getTime() <= finalStretch;
     if (syncedSinceClose && !finalHours) return;
-    if (finalHours && followUpSyncIsFresh_(sender, ctx.now)) return;
+    if (finalHours && followUpSyncIsFresh_(sender, ctx.now, ctx.settings)) return;
     var urgent = finalHours;
     if (!best || (urgent && !best.urgent) || (urgent === best.urgent && soonest < best.opensAt)) {
       best = { sender: sender, opensAt: soonest, urgent: urgent };
@@ -440,6 +473,21 @@ function recoverLead_(ctx, lead) {
     system.lastError = 'Could not recover the send because the sender account is missing.';
     saveSystem_(system);
     return markLeadError_(ctx, lead, system, system.lastError, 12);
+  }
+  if (senderUsesSmtp_(sender)) {
+    system.recoveryTries = (Number(system.recoveryTries) || 0) + 1;
+    if (system.recoveryTries >= 2) {
+      clearRecovery_(system);
+      system.lastError =
+        'SMTP send may have completed at ' +
+        (sender.smtpService || 'provider') +
+        '. Search by recipient or re-send if it did not.';
+      saveSystem_(system);
+      appendLog_(lead.leadId, 'Recovered', sender.email, system.lastError);
+      return slotResult_(false, false, 'Cleared SMTP recovery for ' + lead.leadId + '. Verify at your mail provider.');
+    }
+    saveSystem_(system);
+    return slotResult_(false, false, 'Waiting after an interrupted SMTP send for ' + lead.leadId + '.');
   }
   var token = outreachToken_(lead.leadId, stage);
   var result = gmailListMessages_(
@@ -650,53 +698,102 @@ function sendCandidate_(ctx, candidate) {
 
   var replyId = stage === 'initial' ? '' : formatRfcMessageId_(system.lastMessageId);
   var toHeader = formatToHeader_(lead.name || lead.businessName, lead.email);
-  var raw = buildRawMessage_({
-    from: formatAddress_(sender.displayName || sender.email.split('@')[0], sender.email),
-    to: toHeader,
-    subject: subject,
-    date: ctx.now,
-    inReplyTo: replyId,
-    references: replyId,
-    token: token,
-    html: htmlBody_(personalize_(template.body, lead, personalizeExtras), token)
-  });
-  var result = gmailSend_(sender.email, raw, stage === 'initial' ? '' : lead.threadId);
+  var bodyHtml = prepareOutreachBodyHtml_(
+    personalize_(template.body, lead, personalizeExtras),
+    token,
+    lead.leadId,
+    stage
+  );
+  var toList = leadEmails_(lead);
+  var ccList = outreachCcEmails_(ctx.settings, sender.email, toList);
+  var ccHeader = formatCcHeader_(ccList);
+  var result;
+  if (senderUsesSmtp_(sender)) {
+    result = smtpSendForSender_(sender, toList, subject, bodyHtml, {
+      token: token,
+      inReplyTo: replyId,
+      references: replyId,
+      cc: ccList
+    });
+  } else {
+    var raw = buildRawMessage_({
+      from: formatAddress_(sender.displayName || sender.email.split('@')[0], sender.email),
+      to: toHeader,
+      cc: ccHeader,
+      subject: subject,
+      date: ctx.now,
+      inReplyTo: replyId,
+      references: replyId,
+      token: token,
+      html: bodyHtml
+    });
+    result = gmailSend_(sender.email, raw, stage === 'initial' ? '' : lead.threadId);
+  }
   if (!result.ok) {
     clearRecovery_(system);
     saveSystem_(system);
     return handleGmailFailure_(ctx, sender, result, lead);
   }
   if (!result.data || !result.data.threadId) {
-    appendLog_(lead.leadId, 'Sent ' + stage, sender.email, 'Gmail did not return a thread id. The next slot will look up the sent mail.');
-    return slotResult_(false, true, 'Sent mail for ' + lead.leadId + ' needs a thread id. The next slot will look it up.');
+    var via = senderUsesSmtp_(sender) ? 'SMTP' : 'Gmail';
+    appendLog_(lead.leadId, 'Sent ' + stage, sender.email, via + ' did not return a thread id.');
+    if (!senderUsesSmtp_(sender)) {
+      return slotResult_(false, true, 'Sent mail for ' + lead.leadId + ' needs a thread id. The next slot will look it up.');
+    }
+    result.data = { threadId: 'smtp:' + lead.leadId + ':' + stage, id: '' };
   }
   applySent_(ctx, lead, sender, system, stage, result.data.threadId, result.data.id, subject);
-  appendLog_(lead.leadId, 'Sent ' + stage, sender.email, subject + ' | To: ' + leadEmails_(lead).join(', '));
-  return slotResult_(false, true, 'Sent ' + stage + ' to ' + leadEmails_(lead).join(', ') + '.');
+  var logTo = 'To: ' + toList.join(', ');
+  if (ccList.length) logTo += ' | Cc: ' + ccList.join(', ');
+  appendLog_(lead.leadId, 'Sent ' + stage, sender.email, subject + ' | ' + logTo);
+  return slotResult_(false, true, 'Sent ' + stage + ' to ' + toList.join(', ') + (ccList.length ? ' (Cc: ' + ccList.join(', ') + ')' : '') + '.');
 }
 
 function applySent_(ctx, lead, sender, system, stage, threadId, apiMessageId, subject) {
   var gaps = ctx.settings.followUpGaps || [3, 4, 5];
   if (threadId) lead.threadId = threadId;
+  lead.openStatus = 'Not opened';
+  lead.openedAt = null;
   if (stage === 'initial') {
     lead.status = 'Sent';
     lead.senderEmail = sender.email;
     lead.sentDate = ctx.now;
     lead.replyDate = null;
-    lead.followUpDate = addGap_(ctx.now, gaps[0] || 3, ctx.settings.jitterHoursMax);
+    lead.followUpDate = followUpDateAfterGap_(
+      ctx.now,
+      gaps[0] || 3,
+      ctx.settings.jitterHoursMax,
+      ctx.settings,
+      lead.country
+    );
   } else if (stage === 'fu1') {
     lead.status = 'Follow-up 1';
-    lead.followUpDate = addGap_(ctx.now, gaps[1] || 4, ctx.settings.jitterHoursMax);
+    lead.followUpDate = followUpDateAfterGap_(
+      ctx.now,
+      gaps[1] || 4,
+      ctx.settings.jitterHoursMax,
+      ctx.settings,
+      lead.country
+    );
   } else if (stage === 'fu2') {
     lead.status = 'Follow-up 2';
-    lead.followUpDate = addGap_(ctx.now, gaps[2] || 5, ctx.settings.jitterHoursMax);
+    lead.followUpDate = followUpDateAfterGap_(
+      ctx.now,
+      gaps[2] || 5,
+      ctx.settings.jitterHoursMax,
+      ctx.settings,
+      lead.country
+    );
   } else if (stage === 'fu3') {
     lead.status = 'Closed';
     lead.followUpDate = ctx.now;
   }
+  var missingFollowUpDate = stage !== 'fu3' && !lead.followUpDate;
   saveLead_(lead);
   clearRecovery_(system);
-  system.lastError = '';
+  system.lastError = missingFollowUpDate
+    ? 'Follow-up Date missing after send — run Outreach → Follow-ups → Repair stuck rows'
+    : '';
   system.resumeStatus = '';
   system.lastSubject = subject || system.lastSubject;
   system.gmailApiMessageId = apiMessageId || system.gmailApiMessageId;
@@ -704,9 +801,15 @@ function applySent_(ctx, lead, sender, system, stage, threadId, apiMessageId, su
   if (stage === 'initial') system.setId = system.setId || '';
   saveSystem_(system);
   sender.sentToday = (Number(sender.sentToday) || 0) + 1;
+  sender.emailsSent = (Number(sender.emailsSent) || 0) + 1;
+  sender.openRate = formatOpenRate_(sender);
   sender.lastUsedAt = ctx.now;
   sender.quotaDate = todayString_(ctx.settings.timezone, ctx.now);
-  sender.authStatus = 'Authorized';
+  if (senderUsesSmtp_(sender)) {
+    sender.authStatus = 'SMTP ready';
+  } else {
+    sender.authStatus = 'Authorized';
+  }
   saveSender_(sender);
 }
 
@@ -732,7 +835,11 @@ function markLeadError_(ctx, lead, system, message, backoffHours) {
   system.lastError = message;
   clearRecovery_(system);
   lead.status = 'Error';
-  lead.followUpDate = new Date(ctx.now.getTime() + backoffHours * 60 * 60 * 1000);
+  lead.followUpDate = skipWeekendFollowUpDate_(
+    new Date(ctx.now.getTime() + backoffHours * 60 * 60 * 1000),
+    ctx.settings,
+    lead.country
+  );
   saveSystem_(system);
   saveLead_(lead);
   appendLog_(lead.leadId, 'Error', lead.senderEmail || system.senderEmail, message);
@@ -783,7 +890,11 @@ function handleGmailFailure_(ctx, sender, result, lead) {
     var resume = normalizedStatus_(lead, record);
     record.resumeStatus = resume && resume !== 'Error' ? resume : 'Pending';
     lead.status = 'Error';
-    lead.followUpDate = new Date(ctx.now.getTime() + 60 * 60 * 1000);
+    lead.followUpDate = skipWeekendFollowUpDate_(
+      new Date(ctx.now.getTime() + 60 * 60 * 1000),
+      ctx.settings,
+      lead.country
+    );
     saveSystem_(record);
     saveLead_(lead);
     appendLog_(lead.leadId, 'Error', sender.email, result.message);

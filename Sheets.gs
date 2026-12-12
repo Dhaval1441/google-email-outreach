@@ -23,6 +23,8 @@ var LEAD_HEADERS = [
   'Sent Date',
   'Status',
   'Reply Date',
+  'Open Status',
+  'Opened At',
   'Follow-up Date',
   'Gmail Thread ID'
 ];
@@ -30,9 +32,14 @@ var LEAD_HEADERS = [
 var SENDER_HEADERS = [
   'Email',
   'DisplayName',
+  'Transport',
+  'SmtpService',
   'Active',
   'DailyLimit',
   'SentToday',
+  'EmailsSent',
+  'EmailsOpened',
+  'OpenRate',
   'QuotaDate',
   'LastUsedAt',
   'AuthStatus',
@@ -75,6 +82,18 @@ var FOLLOW_UP_STATUSES = {
   'Follow-up 2': true
 };
 
+/**
+ * Inclusive row/column bounds converted to Sheet.getRange(row, column, numRows, numColumns).
+ * (The 4-arg getRange API uses row/column counts, not end coordinates.)
+ */
+function rangeRect_(sheet, startRow, startCol, endRow, endCol) {
+  if (endRow < startRow) endRow = startRow;
+  if (endCol < startCol) endCol = startCol;
+  var numRows = endRow - startRow + 1;
+  var numCols = endCol - startCol + 1;
+  return sheet.getRange(startRow, startCol, numRows, numCols);
+}
+
 function spreadsheet_() {
   var active = SpreadsheetApp.getActiveSpreadsheet();
   if (active) {
@@ -111,7 +130,8 @@ function defaultSettingsList_() {
     ['JitterHoursMax', 6],
     ['InboxPageSize', 15],
     ['SyncReuseHours', 12],
-    ['Pause', false]
+    ['Pause', false],
+    ['CcEmail', '']
   ];
 }
 
@@ -203,9 +223,37 @@ function leadFromRow_(rowNumber, index, row) {
     sentDate: parseSheetDate_(cell_(row, index, 'Sent Date')),
     status: String(cell_(row, index, 'Status') || '').trim(),
     replyDate: parseSheetDate_(cell_(row, index, 'Reply Date')),
+    openStatus: String(cell_(row, index, 'Open Status') || '').trim(),
+    openedAt: parseSheetDate_(cell_(row, index, 'Opened At')),
     followUpDate: parseSheetDate_(cell_(row, index, 'Follow-up Date')),
     threadId: String(cell_(row, index, 'Gmail Thread ID') || '').trim()
   };
+}
+
+function senderTransportFromRow_(row, index) {
+  var transport = String(cell_(row, index, 'Transport') || '').trim().toLowerCase();
+  if (transport === 'gmail' || transport === 'smtp') return transport;
+  var activeRaw = String(cell_(row, index, 'Active') || '').trim().toLowerCase();
+  if (activeRaw === 'gmail' || activeRaw === 'smtp') return activeRaw;
+  return 'gmail';
+}
+
+function senderActiveFromRow_(row, index) {
+  var activeRaw = cell_(row, index, 'Active');
+  var transportGuess = String(activeRaw || '').trim().toLowerCase();
+  if (transportGuess === 'gmail' || transportGuess === 'smtp') return true;
+  return asBool_(activeRaw);
+}
+
+function senderAuthFromRow_(row, index) {
+  var auth = String(cell_(row, index, 'AuthStatus') || '').trim();
+  if (!auth) return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(auth)) return 'Needs auth';
+  if (auth === '0' || auth === '0%') return 'Needs auth';
+  if (auth.indexOf('1970') !== -1) return 'Needs auth';
+  if (/^authorized$/i.test(auth) || /^needs auth$/i.test(auth) || /^smtp ready$/i.test(auth)) return auth;
+  if (/^Thu |^Mon |GMT/i.test(auth)) return 'Needs auth';
+  return auth;
 }
 
 function senderFromRow_(rowNumber, index, row) {
@@ -213,12 +261,17 @@ function senderFromRow_(rowNumber, index, row) {
     rowNumber: rowNumber,
     email: String(cell_(row, index, 'Email') || '').trim(),
     displayName: String(cell_(row, index, 'DisplayName') || '').trim(),
-    active: asBool_(cell_(row, index, 'Active')),
+    transport: senderTransportFromRow_(row, index),
+    smtpService: String(cell_(row, index, 'SmtpService') || '').trim(),
+    active: senderActiveFromRow_(row, index),
     dailyLimit: Number(cell_(row, index, 'DailyLimit')) || 0,
     sentToday: Number(cell_(row, index, 'SentToday')) || 0,
+    emailsSent: Number(cell_(row, index, 'EmailsSent')) || 0,
+    emailsOpened: Number(cell_(row, index, 'EmailsOpened')) || 0,
+    openRate: String(cell_(row, index, 'OpenRate') || '').trim(),
     quotaDate: cell_(row, index, 'QuotaDate'),
     lastUsedAt: parseSheetDate_(cell_(row, index, 'LastUsedAt')),
-    authStatus: String(cell_(row, index, 'AuthStatus') || '').trim(),
+    authStatus: senderAuthFromRow_(row, index),
     inboxPageToken: String(cell_(row, index, 'InboxPageToken') || '').trim(),
     syncFinishedAt: parseSheetDate_(cell_(row, index, 'SyncFinishedAt')),
     syncQuery: String(cell_(row, index, 'SyncQuery') || '').trim()
@@ -364,8 +417,23 @@ function getSettings() {
       : stored.JitterHoursMax) || 0,
     inboxPageSize: pageSize,
     syncReuseHours: Number(stored.SyncReuseHours) || Number(defaults.SyncReuseHours),
-    pause: asBool_(stored.Pause !== undefined ? stored.Pause : defaults.Pause)
+    pause: asBool_(stored.Pause !== undefined ? stored.Pause : defaults.Pause),
+    ccEmail: String(stored.CcEmail !== undefined ? stored.CcEmail : defaults.CcEmail || '').trim()
   };
+}
+
+/** CC from Settings, omitting addresses already To or the From sender. */
+function outreachCcEmails_(settings, senderEmail, leadToEmails) {
+  var cc = parseEmailList_(settings && settings.ccEmail);
+  if (!cc.length) return [];
+  var skip = {};
+  (leadToEmails || []).forEach(function (e) {
+    skip[String(e).toLowerCase()] = true;
+  });
+  if (senderEmail) skip[String(senderEmail).toLowerCase()] = true;
+  return cc.filter(function (e) {
+    return !skip[e.toLowerCase()];
+  });
 }
 
 function isPaused(settings) {
@@ -507,7 +575,7 @@ function writeLeadColumn_(headerName, leads, valueForLead) {
   if (!col) return;
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return;
-  var current = sheet.getRange(2, col, lastRow - 1, 1).getValues();
+  var current = rangeRect_(sheet, 2, col, lastRow, col).getValues();
   var changed = false;
   leads.forEach(function (lead) {
     var offset = lead.rowNumber - 2;
@@ -519,14 +587,14 @@ function writeLeadColumn_(headerName, leads, valueForLead) {
       changed = true;
     }
   });
-  if (changed) sheet.getRange(2, col, lastRow - 1, 1).setValues(current);
+  if (changed) rangeRect_(sheet, 2, col, lastRow, col).setValues(current);
 }
 
 function saveLead_(lead) {
   var sheet = sheetByName_(LEADS_SHEET);
   var headers = readGrid_(sheet).headers;
   var index = headerIndex_(headers);
-  var current = sheet.getRange(lead.rowNumber, 1, 1, headers.length).getValues()[0];
+  var current = rangeRect_(sheet, lead.rowNumber, 1, lead.rowNumber, headers.length).getValues()[0];
   var values = {
     'Lead ID': lead.leadId || '',
     'Name': lead.name || '',
@@ -539,6 +607,8 @@ function saveLead_(lead) {
     'Sent Date': blankToNullDate_(lead.sentDate),
     'Status': lead.status || '',
     'Reply Date': blankToNullDate_(lead.replyDate),
+    'Open Status': lead.openStatus || '',
+    'Opened At': blankToNullDate_(lead.openedAt),
     'Follow-up Date': blankToNullDate_(lead.followUpDate),
     'Gmail Thread ID': lead.threadId || ''
   };
@@ -546,7 +616,7 @@ function saveLead_(lead) {
     if (index[header] === undefined) return;
     current[index[header]] = values[header];
   });
-  sheet.getRange(lead.rowNumber, 1, 1, headers.length).setValues([current]);
+  rangeRect_(sheet, lead.rowNumber, 1, lead.rowNumber, headers.length).setValues([current]);
 }
 
 function systemValues_(record) {
@@ -570,7 +640,7 @@ function saveSystem_(record) {
   var sheet = sheetByName_(SYSTEM_SHEET);
   var values = systemValues_(record);
   if (record.rowNumber) {
-    sheet.getRange(record.rowNumber, 1, 1, SYSTEM_HEADERS.length).setValues([values]);
+    rangeRect_(sheet, record.rowNumber, 1, record.rowNumber, SYSTEM_HEADERS.length).setValues([values]);
     return record;
   }
   sheet.appendRow(values);
@@ -606,9 +676,14 @@ function senderValues_(sender) {
   return [
     sender.email || '',
     sender.displayName || '',
+    sender.transport || 'gmail',
+    sender.smtpService || '',
     sender.active ? true : false,
     sender.dailyLimit || '',
     sender.sentToday || 0,
+    sender.emailsSent || 0,
+    sender.emailsOpened || 0,
+    sender.openRate || '0%',
     sender.quotaDate || '',
     blankToNullDate_(sender.lastUsedAt),
     sender.authStatus || '',
@@ -618,16 +693,126 @@ function senderValues_(sender) {
   ];
 }
 
-function saveSender_(sender) {
-  var sheet = sheetByName_(SENDERS_SHEET);
-  var values = senderValues_(sender);
-  if (sender.rowNumber) {
-    sheet.getRange(sender.rowNumber, 1, 1, SENDER_HEADERS.length).setValues([values]);
-    return sender;
+function senderFieldMap_(sender) {
+  return {
+    Email: sender.email || '',
+    DisplayName: sender.displayName || '',
+    Transport: sender.transport || 'gmail',
+    SmtpService: sender.smtpService || '',
+    Active: sender.active ? true : false,
+    DailyLimit: sender.dailyLimit || '',
+    SentToday: sender.sentToday || 0,
+    EmailsSent: sender.emailsSent || 0,
+    EmailsOpened: sender.emailsOpened || 0,
+    OpenRate: sender.openRate || '0%',
+    QuotaDate: sender.quotaDate || '',
+    LastUsedAt: blankToNullDate_(sender.lastUsedAt),
+    AuthStatus: sender.authStatus || '',
+    InboxPageToken: sender.inboxPageToken || '',
+    SyncFinishedAt: blankToNullDate_(sender.syncFinishedAt),
+    SyncQuery: sender.syncQuery || ''
+  };
+}
+
+function nextSenderDataRow_(sheet) {
+  var senders = loadSenders_();
+  var next = 2;
+  for (var i = 0; i < senders.length; i++) {
+    if (senders[i].rowNumber >= next) next = senders[i].rowNumber + 1;
   }
-  sheet.appendRow(values);
-  sender.rowNumber = sheet.getLastRow();
+  return next;
+}
+
+function buildSenderRowValues_(headers, fields) {
+  var row = [];
+  for (var c = 0; c < headers.length; c++) {
+    var h = headers[c];
+    row.push(fields[h] !== undefined ? fields[h] : '');
+  }
+  return row;
+}
+
+function applySenderRowUi_(sheet, rowNumber) {
+  var activeCol = columnIndex_(sheet, 'Active');
+  if (!activeCol) return;
+  var rule = SpreadsheetApp.newDataValidation().requireCheckbox().build();
+  sheet.getRange(rowNumber, activeCol).setDataValidation(rule);
+}
+
+/**
+ * @param {{skipCompact?: boolean}} options
+ */
+function saveSender_(sender, options) {
+  options = options || {};
+  ensureSenderHeaders_(sheetByName_(SENDERS_SHEET));
+  var sheet = sheetByName_(SENDERS_SHEET);
+  var grid = readGrid_(sheet);
+  var index = grid.index;
+  var width = Math.max(grid.headers.length, 1);
+  var fields = senderFieldMap_(sender);
+  fields.Active = sender.active !== false;
+
+  var isNew = !sender.rowNumber;
+  if (!sender.rowNumber) sender.rowNumber = nextSenderDataRow_(sheet);
+
+  var current = rangeRect_(sheet, sender.rowNumber, 1, sender.rowNumber, width).getValues()[0];
+  if (!current.length) {
+    current = new Array(width);
+    for (var z = 0; z < width; z++) current[z] = '';
+  }
+  Object.keys(fields).forEach(function (header) {
+    if (index[header] === undefined) return;
+    current[index[header]] = fields[header];
+  });
+  rangeRect_(sheet, sender.rowNumber, 1, sender.rowNumber, width).setValues([current]);
+  applySenderRowUi_(sheet, sender.rowNumber);
+  if (activeCol_(sheet)) {
+    sheet.getRange(sender.rowNumber, activeCol_(sheet)).setValue(sender.active !== false);
+  }
+
+  if (isNew && !options.skipCompact) compactSendersSheet_();
   return sender;
+}
+
+function activeCol_(sheet) {
+  return columnIndex_(sheet, 'Active');
+}
+
+/** Keep sender emails in rows 2, 3, 4… and remove empty trailing rows. */
+function compactSendersSheet_() {
+  var sheet = sheetByName_(SENDERS_SHEET);
+  ensureSenderHeaders_(sheet);
+  var senders = loadSenders_();
+  if (!senders.length) return;
+  senders.sort(function (a, b) {
+    return a.rowNumber - b.rowNumber;
+  });
+  for (var i = 0; i < senders.length; i++) {
+    senders[i].rowNumber = i + 2;
+    saveSender_(senders[i], { skipCompact: true });
+  }
+  var emailCol = columnIndex_(sheet, 'Email');
+  if (!emailCol) return;
+  var last = sheet.getLastRow();
+  var firstExtra = senders.length + 2;
+  if (last < firstExtra) return;
+  var extraEmpty = true;
+  for (var r = firstExtra; r <= last; r++) {
+    if (String(sheet.getRange(r, emailCol).getValue() || '').trim()) {
+      extraEmpty = false;
+      break;
+    }
+  }
+  if (extraEmpty) {
+    sheet.deleteRows(firstExtra, last - firstExtra + 1);
+  }
+}
+
+function ensureSenderHeaders_(sheet) {
+  SENDER_HEADERS.forEach(function (name, idx) {
+    if (idx === 0) return;
+    ensureHeader_(sheet, name, SENDER_HEADERS[idx - 1]);
+  });
 }
 
 function ensureSender_(email) {
@@ -641,9 +826,14 @@ function ensureSender_(email) {
     rowNumber: 0,
     email: email,
     displayName: email.split('@')[0],
+    transport: 'gmail',
+    smtpService: '',
     active: true,
     dailyLimit: settings.dailyLimitDefault,
     sentToday: 0,
+    emailsSent: 0,
+    emailsOpened: 0,
+    openRate: '0%',
     quotaDate: todayString_(settings.timezone, new Date()),
     lastUsedAt: null,
     authStatus: 'Needs auth',
@@ -689,7 +879,7 @@ function saveInboxRows_(rows) {
   var sheet = sheetByName_(INBOX_SHEET);
   var lastRow = sheet.getLastRow();
   if (lastRow > 1) {
-    sheet.getRange(2, 1, lastRow - 1, INBOX_HEADERS.length).clearContent();
+    rangeRect_(sheet, 2, 1, lastRow, INBOX_HEADERS.length).clearContent();
   }
   if (!rows.length) return;
   var values = rows.map(function (row) {
@@ -701,7 +891,7 @@ function saveInboxRows_(rows) {
       row.state || ''
     ];
   });
-  sheet.getRange(2, 1, values.length, INBOX_HEADERS.length).setValues(values);
+  rangeRect_(sheet, 2, 1, 1 + values.length, INBOX_HEADERS.length).setValues(values);
   for (var i = 0; i < rows.length; i++) rows[i].rowNumber = i + 2;
 }
 
@@ -717,7 +907,9 @@ function appendLog_(leadId, action, sender, detail) {
 }
 
 function normalizedStatus_(lead, system) {
-  var status = lead.status || 'Pending';
+  var status = String(lead.status || 'Pending').trim();
+  if (status === 'Follow up 1') status = 'Follow-up 1';
+  if (status === 'Follow up 2') status = 'Follow-up 2';
   if (status === 'Error') {
     return (system && system.resumeStatus) || 'Pending';
   }
@@ -786,6 +978,24 @@ function addGap_(fromDate, days, jitterHours) {
   return new Date(fromDate.getTime() + ms + jitter);
 }
 
+/**
+ * Follow-up Date for the sheet: gap from send time, then roll Sat/Sun → Monday
+ * (lead country timezone) when SendOnWeekends is off.
+ */
+function followUpDateAfterGap_(fromDate, days, jitterHours, settings, country) {
+  var raw = addGap_(fromDate, days, jitterHours);
+  return skipWeekendFollowUpDate_(raw, settings, country);
+}
+
+function skipWeekendFollowUpDate_(date, settings, country) {
+  if (!date || settings.sendOnWeekends) return date;
+  var zone = timezoneForCountry_(country) || settings.timezone || 'Asia/Kolkata';
+  var weekday = Number(Utilities.formatDate(date, zone, 'u'));
+  if (weekday !== 6 && weekday !== 7) return date;
+  var addDays = weekday === 6 ? 2 : 1;
+  return new Date(date.getTime() + addDays * 24 * 60 * 60 * 1000);
+}
+
 function allowedTriggerMinutes_(value) {
   var allowed = [1, 5, 10, 15, 30];
   var target = Number(value) || 10;
@@ -821,13 +1031,78 @@ function formatHeaderRow_(sheet, width) {
   sheet.setFrozenRows(1);
 }
 
-function ensureHeader_(sheet, headerName, afterHeader) {
+function readHeaderRow_(sheet) {
   var lastCol = Math.max(sheet.getLastColumn(), 1);
-  var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (cell) {
+  return sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (cell) {
     return String(cell).trim();
   });
+}
+
+/**
+ * Add one header: insert after anchor column, or append at end if anchor missing.
+ * @return {string|null} header name if added
+ */
+function addOrAppendColumn_(sheet, headerName, afterHeaderName) {
+  if (columnIndex_(sheet, headerName)) return null;
+  var afterCol = afterHeaderName ? columnIndex_(sheet, afterHeaderName) : 0;
+  var targetCol;
+  if (afterCol > 0) {
+    sheet.insertColumnAfter(afterCol);
+    targetCol = afterCol + 1;
+  } else {
+    targetCol = Math.max(sheet.getLastColumn(), 1) + 1;
+  }
+  sheet
+    .getRange(1, targetCol)
+    .setValue(headerName)
+    .setFontWeight('bold')
+    .setBackground('#e8f0fe');
+  return headerName;
+}
+
+/** Leads + Senders columns for open tracking and open rate. */
+function ensureTrackingColumns_() {
+  var ss = spreadsheet_();
+  var leads = ss.getSheetByName(LEADS_SHEET);
+  if (!leads) throw new Error('Missing the Leads tab. Run Outreach → Setup sheets first.');
+  var senders = ss.getSheetByName(SENDERS_SHEET);
+  if (!senders) throw new Error('Missing the Senders tab. Run Outreach → Setup sheets first.');
+
+  var added = [];
+  var n;
+
+  n = addOrAppendColumn_(leads, 'Open Status', 'Reply Date');
+  if (n) added.push('Leads: ' + n);
+  n = addOrAppendColumn_(leads, 'Opened At', 'Open Status');
+  if (n) added.push('Leads: ' + n);
+
+  n = addOrAppendColumn_(senders, 'EmailsSent', 'SentToday');
+  if (n) added.push('Senders: ' + n);
+  n = addOrAppendColumn_(senders, 'EmailsOpened', 'EmailsSent');
+  if (n) added.push('Senders: ' + n);
+  n = addOrAppendColumn_(senders, 'OpenRate', 'EmailsOpened');
+  if (n) added.push('Senders: ' + n);
+  n = addOrAppendColumn_(senders, 'Transport', 'DisplayName');
+  if (n) added.push('Senders: ' + n);
+  n = addOrAppendColumn_(senders, 'SmtpService', 'Transport');
+  if (n) added.push('Senders: ' + n);
+
+  try {
+    textColumn_(leads, 'Open Status');
+    dateTimeColumn_(leads, 'Opened At');
+    textColumn_(senders, 'OpenRate');
+  } catch (fmtErr) {
+    Logger.log(fmtErr);
+  }
+
+  SpreadsheetApp.flush();
+  return added;
+}
+
+function ensureHeader_(sheet, headerName, afterHeader) {
+  var headers = readHeaderRow_(sheet);
   if (headers.indexOf(headerName) !== -1) return;
-  var after = headers.indexOf(afterHeader);
+  var after = afterHeader ? headers.indexOf(afterHeader) : -1;
   if (after === -1) {
     sheet.getRange(1, headers.length + 1).setValue(headerName);
     formatHeaderRow_(sheet, headers.length + 1);
@@ -843,7 +1118,7 @@ function ensureSheet_(name, headers) {
   var sheet = ss.getSheetByName(name);
   if (!sheet) sheet = ss.insertSheet(name);
   if (sheet.getLastRow() === 0 || String(sheet.getRange(1, 1).getValue()).trim() === '') {
-    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    rangeRect_(sheet, 1, 1, 1, headers.length).setValues([headers]);
   }
   formatHeaderRow_(sheet, headers.length);
   return sheet;
@@ -852,11 +1127,11 @@ function ensureSheet_(name, headers) {
 function textColumn_(sheet, headerName) {
   var col = columnIndex_(sheet, headerName);
   if (!col) return;
-  sheet.getRange(2, col, Math.max(sheet.getMaxRows() - 1, 1), 1).setNumberFormat('@');
+  rangeRect_(sheet, 2, col, sheet.getMaxRows(), col).setNumberFormat('@');
 }
 
 function dateTimeColumn_(sheet, headerName) {
   var col = columnIndex_(sheet, headerName);
   if (!col) return;
-  sheet.getRange(2, col, Math.max(sheet.getMaxRows() - 1, 1), 1).setNumberFormat('yyyy-mm-dd hh:mm');
+  rangeRect_(sheet, 2, col, sheet.getMaxRows(), col).setNumberFormat('yyyy-mm-dd hh:mm');
 }
